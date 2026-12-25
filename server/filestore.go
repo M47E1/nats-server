@@ -3772,7 +3772,7 @@ func (fs *fileStore) filteredBlockRange(filter string, wc bool) (uint32, uint32)
 	}
 
 	if wc {
-		firstBlock, lastBlock := fs.blks[0].index, fs.lmb.index
+		firstBlock, lastBlock := fs.blks[0].index, fs.blks[len(fs.blks)-1].index
 		fs.psim.MatchUntil(stringToBytes(filter), func(_ []byte, info *psi) bool {
 			start = min(start, info.fblk)
 			stop = max(stop, info.lblk)
@@ -3793,73 +3793,47 @@ func (fs *fileStore) filteredBlockRange(filter string, wc bool) (uint32, uint32)
 	return start, stop
 }
 
-// This is used to see if we can selectively jump start blocks based on filter subject and a starting block index.
-// Will return -1 and ErrStoreEOF if no matches at all or no more from where we are.
-func (fs *fileStore) checkSkipFirstBlock(filter string, wc bool, bi int) (int, error) {
-	// If we match everything, just move to next blk.
-	if filter == _EMPTY_ || filter == fwcs {
-		return bi + 1, nil
-	}
-	if wc && fs.psim.Size() > highCardinalityThreshold {
-		return bi + 1, nil
-	}
-	start, stop := fs.filteredBlockRange(filter, wc)
-	if stop == 0 {
-		return -1, ErrStoreEOF
-	}
-	return fs.selectSkipFirstBlock(bi, start, stop)
-}
-
-// This is used to see if we can selectively jump start blocks based on filter subjects and a starting block index.
-// Will return -1 and ErrStoreEOF if no matches at all or no more from where we are.
-func (fs *fileStore) checkSkipFirstBlockMulti(sl *gsl.SimpleSublist, bi int) (int, error) {
-	// Don't bother if full wildcard.
-	if sl.MatchesFullWildcard() || fs.psim.Size() > highCardinalityThreshold {
-		return bi + 1, nil
-	}
-	// Move through psim to gather start and stop bounds.
+// filteredBlockRangeMulti returns the first and last block indexes that may contain
+// messages with subjects matching any filter in sl.
+// Returns (0, 0) if no subjects match. Lock should be held.
+func (fs *fileStore) filteredBlockRangeMulti(sl *gsl.SimpleSublist) (uint32, uint32) {
 	start, stop := uint32(math.MaxUint32), uint32(0)
-	guard := fs.blks[bi].getIndex() + 1
-	stree.IntersectGSL(fs.psim, sl, func(subj []byte, psi *psi) bool {
-		if psi.fblk < start {
-			start = psi.fblk
-		}
-		if start == guard {
-			// One of the subjects matches the next block, so there's no point in carrying on trying to skip.
-			return false
-		}
-		if psi.lblk > stop {
-			stop = psi.lblk
-		}
-		return true
+	if len(fs.blks) == 0 {
+		return 0, 0
+	}
+
+	firstBlock, lastBlock := fs.blks[0].index, fs.blks[len(fs.blks)-1].index
+	stree.IntersectGSL(fs.psim, sl, func(_ []byte, info *psi) bool {
+		start = min(start, info.fblk)
+		stop = max(stop, info.lblk)
+		return !(start <= firstBlock && stop >= lastBlock)
 	})
-	if start == guard {
-		return bi + 1, nil
+
+	if stop == 0 {
+		return 0, 0
 	}
-	// Nothing was found.
-	if start == uint32(math.MaxUint32) {
-		return -1, ErrStoreEOF
-	}
-	return fs.selectSkipFirstBlock(bi, start, stop)
+	return start, stop
 }
 
-func (fs *fileStore) selectSkipFirstBlock(bi int, start, stop uint32) (int, error) {
-	// Can not be nil so ok to inline dereference.
-	mbi := fs.blks[bi].getIndex()
-	// All matching msgs are behind us.
-	// Less than AND equal is important because we were called because we missed searching bi.
-	if stop <= mbi {
-		return -1, ErrStoreEOF
+// findBlockIndex returns the slice index in fs.blks of the first block with index >= blkIdx,
+// or -1 if no such block exists. Lock should be held.
+func (fs *fileStore) findBlockIndex(blkIdx uint32) int {
+	ni := sort.Search(len(fs.blks), func(i int) bool {
+		return fs.blks[i].index >= blkIdx
+	})
+	if ni >= len(fs.blks) {
+		return -1
 	}
-	// If start is > index return dereference of fs.blks index.
-	if start > mbi {
-		if mb := fs.bim[start]; mb != nil {
-			ni, _ := fs.selectMsgBlockWithIndex(atomic.LoadUint64(&mb.last.seq))
-			return ni, nil
-		}
-	}
-	// Otherwise just bump to the next one.
-	return bi + 1, nil
+	return ni
+}
+
+// isFssCold reports whether the block's per-subject index is unloaded and would
+// require reading the block from disk to scan it.
+func (mb *msgBlock) isFssCold() bool {
+	mb.mu.RLock()
+	cold := mb.fssNotLoaded()
+	mb.mu.RUnlock()
+	return cold
 }
 
 // This is used to see if we can selectively jump back blocks based on filter subject and a starting block index.
@@ -10066,14 +10040,18 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 
 	// If start is less than or equal to beginning of our stream, meaning our first call,
 	// let's check the psim to see if we can skip ahead.
+	var maxBlkIdx uint32
 	if start <= fs.state.FirstSeq {
 		var total uint64
-		blkStart := uint32(math.MaxUint32)
+		blkStart, blkStop := uint32(math.MaxUint32), uint32(0)
 		stree.IntersectGSL(fs.psim, sl, func(subj []byte, psi *psi) bool {
 			total += psi.total
-			// Keep track of start index for this subject.
+			// Keep track of start and stop indexes for this subject.
 			if psi.fblk < blkStart {
 				blkStart = psi.fblk
+			}
+			if psi.lblk > blkStop {
+				blkStop = psi.lblk
 			}
 			return true
 		})
@@ -10081,6 +10059,7 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 		if total == 0 {
 			return nil, fs.state.LastSeq, ErrStoreEOF
 		}
+		maxBlkIdx = blkStop
 		// We can skip ahead.
 		if mb := fs.bim[blkStart]; mb != nil {
 			fseq := atomic.LoadUint64(&mb.first.seq)
@@ -10090,7 +10069,22 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 		}
 	}
 
+	canUsePsim := !sl.MatchesFullWildcard() && !fs.noTrackSubjects() && fs.psim.Size() <= highCardinalityThreshold
 	if bi, _ := fs.selectMsgBlockWithIndex(start); bi >= 0 {
+		// If the starting block's per-subject index is cold on disk, consult psim first
+		// so we don't load blocks that cannot contain any matching messages.
+		if maxBlkIdx == 0 && canUsePsim && fs.blks[bi].isFssCold() {
+			fblk, lblk := fs.filteredBlockRangeMulti(sl)
+			if lblk == 0 || lblk < fs.blks[bi].index {
+				return nil, fs.state.LastSeq, ErrStoreEOF
+			}
+			maxBlkIdx = lblk
+			if fblk > fs.blks[bi].index {
+				if bi = fs.findBlockIndex(fblk); bi < 0 {
+					return nil, fs.state.LastSeq, ErrStoreEOF
+				}
+			}
+		}
 		for i := bi; i < len(fs.blks); i++ {
 			mb := fs.blks[i]
 			if sm, expireOk, err := mb.firstMatchingMulti(sl, start, smp); err == nil {
@@ -10105,22 +10099,25 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 				if expireOk {
 					mb.tryForceExpireCache()
 				}
-				// Nothing found in this block. We missed, if first block (bi) check psim.
-				// Similar to above if start <= first seq.
-				// TODO(dlc) - For v2 track these by filter subject since they will represent filtered consumers.
-				// We should not do this at all if we are already on the last block.
-				// Nor if the next block is the last one, since we can simply skip to it.
-				if i == bi && i < len(fs.blks)-2 {
-					nbi, err := fs.checkSkipFirstBlockMulti(sl, bi)
-					// Nothing available.
-					if err == ErrStoreEOF {
+				if maxBlkIdx > 0 && mb.index >= maxBlkIdx {
+					return nil, fs.state.LastSeq, ErrStoreEOF
+				}
+				// Nothing found in this block. We missed, if first block (bi) check psim
+				// unless only the last block remains and its subject index is already in memory.
+				if maxBlkIdx == 0 && i == bi && (i < len(fs.blks)-2 || (i == len(fs.blks)-2 && fs.blks[i+1].isFssCold())) && canUsePsim {
+					fblk, lblk := fs.filteredBlockRangeMulti(sl)
+					if lblk == 0 || lblk <= mb.index {
 						return nil, fs.state.LastSeq, ErrStoreEOF
 					}
-					// See if we can jump ahead here.
-					// Right now we can only spin on first, so if we have interior sparseness need to favor checking per block fss if loaded.
-					// For v2 will track all blocks that have matches for psim.
-					if nbi > i {
-						i = nbi - 1 // Offset the loop's i++
+					maxBlkIdx = lblk
+					if fblk > mb.index {
+						nbi := fs.findBlockIndex(fblk)
+						if nbi < 0 {
+							return nil, fs.state.LastSeq, ErrStoreEOF
+						}
+						if nbi > i {
+							i = nbi - 1 // Offset the loop's i++
+						}
 					}
 				}
 			}
@@ -10163,7 +10160,23 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 		}
 	}
 
+	canUsePsim := filter != _EMPTY_ && filter != fwcs && !fs.noTrackSubjects() && (!wc || fs.psim.Size() <= highCardinalityThreshold)
 	if bi, _ := fs.selectMsgBlockWithIndex(start); bi >= 0 {
+		var maxBlkIdx uint32
+		// If the starting block's per-subject index is cold on disk, consult psim first
+		// so we don't load blocks that cannot contain any matching messages.
+		if canUsePsim && fs.blks[bi].isFssCold() {
+			fblk, lblk := fs.filteredBlockRange(filter, wc)
+			if lblk == 0 || lblk < fs.blks[bi].index {
+				return nil, fs.state.LastSeq, ErrStoreEOF
+			}
+			maxBlkIdx = lblk
+			if fblk > fs.blks[bi].index {
+				if bi = fs.findBlockIndex(fblk); bi < 0 {
+					return nil, fs.state.LastSeq, ErrStoreEOF
+				}
+			}
+		}
 		for i := bi; i < len(fs.blks); i++ {
 			mb := fs.blks[i]
 			if sm, expireOk, err := mb.firstMatching(filter, wc, start, sm); err == nil {
@@ -10178,24 +10191,25 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 				if expireOk {
 					mb.tryForceExpireCache()
 				}
-				// Nothing found in this block. We missed, if first block (bi) check psim.
-				// Similar to above if start <= first seq.
-				// TODO(dlc) - For v2 track these by filter subject since they will represent filtered consumers.
-				// We should not do this at all if we are already on the last block.
-				// Nor if the next block is the last one, since we can simply skip to it.
-				// Also if we are a wildcard do not check if large subject space.
-				const wcMaxSizeToCheck = 64 * 1024
-				if i == bi && i < len(fs.blks)-2 && (!wc || fs.psim.Size() < wcMaxSizeToCheck) {
-					nbi, err := fs.checkSkipFirstBlock(filter, wc, bi)
-					// Nothing available.
-					if err == ErrStoreEOF {
+				if maxBlkIdx > 0 && mb.index >= maxBlkIdx {
+					return nil, fs.state.LastSeq, ErrStoreEOF
+				}
+				// Nothing found in this block. We missed, if first block (bi) check psim
+				// unless only the last block remains and its subject index is already in memory.
+				if maxBlkIdx == 0 && i == bi && (i < len(fs.blks)-2 || (i == len(fs.blks)-2 && fs.blks[i+1].isFssCold())) && canUsePsim {
+					fblk, lblk := fs.filteredBlockRange(filter, wc)
+					if lblk == 0 || lblk <= mb.index {
 						return nil, fs.state.LastSeq, ErrStoreEOF
 					}
-					// See if we can jump ahead here.
-					// Right now we can only spin on first, so if we have interior sparseness need to favor checking per block fss if loaded.
-					// For v2 will track all blocks that have matches for psim.
-					if nbi > i {
-						i = nbi - 1 // Offset the loop's i++
+					maxBlkIdx = lblk
+					if fblk > mb.index {
+						nbi := fs.findBlockIndex(fblk)
+						if nbi < 0 {
+							return nil, fs.state.LastSeq, ErrStoreEOF
+						}
+						if nbi > i {
+							i = nbi - 1 // Offset the loop's i++
+						}
 					}
 				}
 			}

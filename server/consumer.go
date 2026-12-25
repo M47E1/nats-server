@@ -461,6 +461,7 @@ type consumer struct {
 	adflr             uint64             // ack delivery floor
 	asflr             uint64             // ack store floor
 	chkflr            uint64             // our check floor, interest streams only.
+	chkGen            uint64             // incremented on filter/reset/close; invalidates in-flight interest checks.
 	npc               int64              // Num Pending Count
 	npf               uint64             // Num Pending Floor Sequence
 	dsubj             string
@@ -2732,7 +2733,10 @@ func (o *consumer) updateConfig(cfg *ConsumerConfig) error {
 	// Check for Subject Filters update.
 	newSubjects := gatherSubjectFilters(cfg.FilterSubject, cfg.FilterSubjects)
 	updatedFilters := !subjectSliceEqual(newSubjects, o.subjf.subjects())
+	var oldSubjf subjectFilters
+	var oldFilters *gsl.SimpleSublist
 	if updatedFilters {
+		oldSubjf, oldFilters = o.subjf, o.filters
 		newSubjf := make(subjectFilters, 0, len(newSubjects))
 		for _, newFilter := range newSubjects {
 			fs := &subjectFilter{
@@ -2765,6 +2769,8 @@ func (o *consumer) updateConfig(cfg *ConsumerConfig) error {
 				}
 			}
 		}
+		o.chkflr = 0
+		o.chkGen++
 	}
 
 	// Check whether the pause has changed
@@ -2802,7 +2808,7 @@ func (o *consumer) updateConfig(cfg *ConsumerConfig) error {
 			mset := o.mset
 			o.mu.Unlock()
 			if mset != nil {
-				o.cleanupNoInterestMessages(mset, false)
+				o.cleanupNoInterestMessagesForFilters(mset, false, oldSubjf, oldFilters)
 			}
 			o.mu.Lock()
 		}
@@ -3094,6 +3100,8 @@ func (o *consumer) resetLocalStartingSeq(seq uint64) (bool, error) {
 	o.rdqi.Empty()
 	o.sseq, o.dseq = seq, 1
 	o.adflr, o.asflr = o.dseq-1, o.sseq-1
+	o.chkflr = 0
+	o.chkGen++
 	o.ldt, o.lat = time.Time{}, time.Time{}
 	return recalcPending, nil
 }
@@ -3587,6 +3595,8 @@ func (o *consumer) applyState(state *ConsumerState) {
 	o.asflr = state.AckFloor.Stream
 	o.pending = state.Pending
 	o.rdc = state.Redelivered
+	o.chkflr = 0
+	o.chkGen++
 
 	// Setup tracking timer if we have restored pending.
 	if o.isLeader() && len(o.pending) > 0 {
@@ -4133,6 +4143,61 @@ func (o *consumer) needAck(sseq uint64, subj *string) bool {
 	}
 
 	return needAck
+}
+
+// holdFloorLocked returns the minimum stream sequence from which this consumer is
+// guaranteed to require an ack for every matching message (ignoring preAcks),
+// or math.MaxUint64 if no such floor can be guaranteed.
+// Caller must hold o.mu (read or write lock).
+func (o *consumer) holdFloorLocked() uint64 {
+	if o.closed || (o.subjf != nil && o.mset == nil) {
+		return math.MaxUint64
+	}
+	var asflr, osseq uint64
+	if o.isLeader() {
+		asflr, osseq = o.asflr, o.sseq
+	} else {
+		if o.store == nil {
+			return math.MaxUint64
+		}
+		state, err := o.store.BorrowState()
+		if err != nil || state == nil {
+			return math.MaxUint64
+		}
+		asflr, osseq = state.AckFloor.Stream, state.Delivered.Stream+1
+	}
+	if asflr&(1<<63) != 0 || asflr == math.MaxUint64 {
+		return math.MaxUint64
+	}
+	floor := asflr + 1
+	if o.cfg.AckPolicy == AckExplicit && osseq > floor {
+		floor = osseq
+	}
+	return floor
+}
+
+// filtersCover reports whether parent filters match every subject matched by child filters.
+// An empty subjectFilters means unfiltered (matches all subjects).
+func filtersCover(parent, child subjectFilters) bool {
+	if len(parent) == 0 || (len(parent) == 1 && parent[0].subject == fwcs) {
+		return true
+	}
+	if len(child) == 0 {
+		return false
+	}
+	for _, cf := range child {
+		covered := false
+		for _, pf := range parent {
+			if isSubsetMatchTokenized(cf.tokenizedSubject, pf.tokenizedSubject) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
 }
 
 type PriorityGroup struct {
@@ -6530,6 +6595,8 @@ func (o *consumer) hasSkipListPending() bool {
 // is ahead of the stream's last sequence.
 // Lock should be held.
 func (o *consumer) reconcileStateWithStream(streamLastSeq uint64) {
+	o.chkflr = 0
+	o.chkGen++
 	// If an ack floor is higher than stream last sequence,
 	// reset back down but keep the highest known sequences.
 	if o.asflr > streamLastSeq {
@@ -6988,6 +7055,7 @@ func (o *consumer) stopWithFlags(dflag, sdflag, doSignal, advisory bool) error {
 		return nil
 	}
 	o.closed = true
+	o.chkGen++
 
 	// Signal to the monitor loop.
 	// Can't use only qch here, since that's used when stepping down as a leader.
@@ -7143,19 +7211,46 @@ func (o *consumer) stopWithFlags(dflag, sdflag, doSignal, advisory bool) error {
 // ignoreInterest marks whether the consumer should be ignored when determining interest.
 // No lock held on entry.
 func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) {
+	o.cleanupNoInterestMessagesForFilters(mset, ignoreInterest, nil, nil)
+}
+
+func (o *consumer) cleanupNoInterestMessagesForFilters(mset *stream, ignoreInterest bool, subjf subjectFilters, filters *gsl.SimpleSublist) {
 	o.mu.Lock()
 	if !o.isLeader() {
 		o.readStoredState()
 	}
-	start := o.asflr
-	o.mu.Unlock()
-
-	// Make sure we start at worst with first sequence in the stream.
-	state := mset.state()
-	if start < state.FirstSeq {
-		start = state.FirstSeq
+	ap := o.cfg.AckPolicy
+	asflr := o.asflr
+	osseq := o.sseq
+	if ignoreInterest {
+		subjf = o.subjf
+		filters = o.filters
 	}
-	stop := state.LastSeq
+	// Collect candidate sequences tracked individually in memory (pending and redelivered/maxDelivered).
+	var seqs []uint64
+	if ap == AckExplicit {
+		if n := len(o.pending) + len(o.rdc); n > 0 {
+			seqs = make([]uint64, 0, n)
+			for seq := range o.pending {
+				if seq > asflr {
+					seqs = append(seqs, seq)
+				}
+			}
+			for seq := range o.rdc {
+				if _, dup := o.pending[seq]; !dup || seq <= asflr {
+					seqs = append(seqs, seq)
+				}
+			}
+		}
+	} else if len(o.rdc) > 0 {
+		seqs = make([]uint64, 0, len(o.rdc))
+		for seq := range o.rdc {
+			if seq <= asflr {
+				seqs = append(seqs, seq)
+			}
+		}
+	}
+	o.mu.Unlock()
 
 	// Consumer's interests are ignored by default. If we should not ignore interest, unset.
 	co := o
@@ -7163,46 +7258,182 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 		co = nil
 	}
 
-	var rmseqs []uint64
+	// Fast path when no consumers remain on the stream.
 	mset.mu.RLock()
-
-	// If over this amount of messages to check, optimistically call to checkInterestState().
-	// It will not always do the right thing in removing messages that lost interest, but ensures
-	// we don't degrade performance by doing a linear scan through the whole stream.
-	// Messages might need to expire based on limits to be cleaned up.
-	// TODO(dlc) - Better way?
-	const bailThresh = 100_000
-
-	// Check if we would be spending too much time here and defer to separate go routine.
 	if len(mset.consumers) == 0 {
 		mset.mu.RUnlock()
 		mset.mu.Lock()
-		defer mset.mu.Unlock()
-		mset.store.Purge()
-		var state StreamState
-		mset.store.FastState(&state)
-		mset.lseq = state.LastSeq
-		// Also make sure we clear any pending acks.
-		mset.clearAllPreAcksBelowFloor(state.FirstSeq)
-		return
-	} else if stop-start > bailThresh {
+		if len(mset.consumers) == 0 {
+			mset.store.Purge()
+			var state StreamState
+			mset.store.FastState(&state)
+			mset.lseq = state.LastSeq
+			// Also make sure we clear any pending acks.
+			mset.clearAllPreAcksBelowFloor(state.FirstSeq)
+			mset.mu.Unlock()
+			return
+		}
+		mset.mu.Unlock()
+	} else {
 		mset.mu.RUnlock()
-		go mset.checkInterestState()
-		return
 	}
 
-	mset.mu.RUnlock()
-	mset.mu.Lock()
-	for seq := start; seq <= stop; seq++ {
-		if mset.noInterest(seq, co) {
-			rmseqs = append(rmseqs, seq)
+	state := mset.state()
+	if state.Msgs == 0 || state.FirstSeq == 0 || state.FirstSeq > state.LastSeq {
+		return
+	}
+	firstSeq, stop := state.FirstSeq, state.LastSeq
+
+	// If another remaining consumer covers all of this consumer's filters from coverFloor
+	// onward, no message at seq >= coverFloor can lose interest.
+	coverFloor := mset.coveringHoldFloor(co, subjf)
+	maxStop := stop
+	if coverFloor == 0 {
+		maxStop = 0
+	} else if coverFloor-1 < maxStop {
+		maxStop = coverFloor - 1
+	}
+
+	store := mset.store
+	const cleanupBatchSize = 256
+
+	// 1. Check pending and redelivered (including maxDelivered) sequences directly.
+	if len(seqs) > 0 && maxStop >= firstSeq {
+		slices.Sort(seqs)
+		var rmseqs []uint64
+		for i := 0; i < len(seqs); {
+			if mset.closed.Load() {
+				return
+			}
+			end := min(i+cleanupBatchSize, len(seqs))
+			rmseqs = rmseqs[:0]
+			mset.mu.Lock()
+			if mset.closed.Load() {
+				mset.mu.Unlock()
+				return
+			}
+			for _, seq := range seqs[i:end] {
+				if seq < firstSeq {
+					continue
+				}
+				if seq > maxStop {
+					end = len(seqs)
+					break
+				}
+				if mset.noInterest(seq, co) {
+					rmseqs = append(rmseqs, seq)
+				}
+			}
+			mset.mu.Unlock()
+			for _, seq := range rmseqs {
+				if _, err := store.RemoveMsg(seq); err == ErrStoreClosed {
+					return
+				}
+			}
+			i = end
 		}
 	}
-	mset.mu.Unlock()
 
-	// These can be removed.
-	for _, seq := range rmseqs {
-		mset.store.RemoveMsg(seq)
+	// 2. Check undelivered / unacked matching messages in [scanStart, maxStop].
+	asflrNext := asflr + 1
+	if asflr == math.MaxUint64 {
+		asflrNext = math.MaxUint64
+	}
+	scanStart := max(firstSeq, asflrNext)
+	if ap == AckExplicit {
+		scanStart = max(scanStart, osseq)
+	}
+	if scanStart > maxStop {
+		return
+	}
+
+	var filter string
+	var wc bool
+	if filters == nil && len(subjf) > 0 {
+		filter, wc = subjf[0].subject, subjf[0].hasWildcard
+	}
+
+	type seqSubj struct {
+		seq  uint64
+		subj string
+	}
+
+	cleanupRange := func(startSeq, stopSeq uint64, limit int) (uint64, bool) {
+		var smv StoreMsg
+		batch := make([]seqSubj, 0, cleanupBatchSize)
+		var rmseqs []uint64
+		checked := 0
+		for seq := startSeq; seq <= stopSeq; {
+			if mset.closed.Load() {
+				return 0, true
+			}
+			batch = batch[:0]
+			done := false
+			for len(batch) < cleanupBatchSize && seq <= stopSeq {
+				if limit > 0 && checked >= limit {
+					break
+				}
+				var (
+					sm   *StoreMsg
+					nseq uint64
+					err  error
+				)
+				if filters != nil {
+					sm, nseq, err = store.LoadNextMsgMulti(filters, seq, &smv)
+				} else {
+					sm, nseq, err = store.LoadNextMsg(filter, wc, seq, &smv)
+				}
+				if err != nil {
+					done = true
+					break
+				}
+				if nseq > stopSeq {
+					done = true
+					break
+				}
+				batch = append(batch, seqSubj{seq: nseq, subj: copyString(sm.subj)})
+				checked++
+				seq = nseq + 1
+			}
+			if len(batch) > 0 {
+				rmseqs = rmseqs[:0]
+				mset.mu.Lock()
+				if mset.closed.Load() {
+					mset.mu.Unlock()
+					return 0, true
+				}
+				for _, item := range batch {
+					if mset.noInterestWithSubject(item.seq, item.subj, co) {
+						rmseqs = append(rmseqs, item.seq)
+					}
+				}
+				mset.mu.Unlock()
+				for _, rseq := range rmseqs {
+					if _, err := store.RemoveMsg(rseq); err == ErrStoreClosed {
+						return 0, true
+					}
+				}
+			}
+			if done || seq > stopSeq {
+				return 0, true
+			}
+			if limit > 0 && checked >= limit {
+				return seq, false
+			}
+		}
+		return 0, true
+	}
+
+	// Process up to syncCleanupLimit matching candidates synchronously so typical deletes
+	// and filter updates complete immediately without scanning unrelated consumers.
+	// Only defer the remainder of THIS consumer's candidates to a background goroutine.
+	const syncCleanupLimit = 10_000
+	if nextSeq, done := cleanupRange(scanStart, maxStop, syncCleanupLimit); !done && mset.srv != nil {
+		srv := mset.srv
+		srv.startGoRoutine(func() {
+			defer srv.grWG.Done()
+			cleanupRange(nextSeq, maxStop, 0)
+		})
 	}
 }
 
@@ -7429,19 +7660,42 @@ func (o *consumer) isMonitorRunning() bool {
 var errAckFloorHigherThanLastSeq = errors.New("consumer ack floor is higher than streams last sequence")
 var errAckFloorInvalid = errors.New("consumer ack floor is invalid")
 
+type interestCover struct {
+	owner        *consumer
+	gen          uint64
+	subjf        subjectFilters
+	holdFloor    uint64
+	compactFloor uint64
+}
+
+type interestCheckResult struct {
+	gen       uint64
+	subjf     subjectFilters
+	holdFloor uint64
+	chkflr    uint64
+	coverOk   bool
+}
+
 // If we are a consumer of an interest or workqueue policy stream, process that state and make sure consistent.
 func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
+	_, err := o.checkStateForInterestStreamWithCovers(ss, nil)
+	return err
+}
+
+func (o *consumer) checkStateForInterestStreamWithCovers(ss *StreamState, covers []interestCover) (interestCheckResult, error) {
 	o.mu.RLock()
 	// See if we need to process this update if our parent stream is not a limits policy stream.
 	mset := o.mset
 	shouldProcessState := mset != nil && o.retention != LimitsPolicy
 	if o.closed || !shouldProcessState || o.store == nil || ss == nil {
+		chkflr := o.chkflr
 		o.mu.RUnlock()
-		return nil
+		return interestCheckResult{chkflr: chkflr}, nil
 	}
 	store := mset.store
 	state, err := o.store.State()
 
+	gen := o.chkGen
 	filters, subjf, filter := o.filters, o.subjf, _EMPTY_
 	var wc bool
 	if filters == nil && subjf != nil {
@@ -7451,13 +7705,16 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 	o.mu.RUnlock()
 
 	if err != nil {
-		return err
+		return interestCheckResult{}, err
+	}
+	if state == nil {
+		return interestCheckResult{}, ErrStoreClosed
 	}
 
 	asflr := state.AckFloor.Stream
 	// Protect ourselves against rolling backwards.
 	if asflr&(1<<63) != 0 {
-		return errAckFloorInvalid
+		return interestCheckResult{}, errAckFloorInvalid
 	}
 	dflr := asflr
 	if len(state.Pending) > 0 && state.Delivered.Stream > dflr {
@@ -7469,11 +7726,31 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 	// We have no interest in any of the stream's messages, so our check floor is our ack floor+1.
 	if asflr > ss.LastSeq {
 		o.mu.Lock()
-		if asflr+1 > o.chkflr {
+		if !o.closed && o.chkGen == gen && asflr+1 > o.chkflr {
 			o.chkflr = asflr + 1
 		}
+		chkflr := o.chkflr
 		o.mu.Unlock()
-		return errAckFloorHigherThanLastSeq
+		return interestCheckResult{chkflr: chkflr}, errAckFloorHigherThanLastSeq
+	}
+
+	// Match already-checked covering consumers against the exact subjf snapshotted above,
+	// verifying each cover's generation is still current without holding two consumer locks at once.
+	holdLimit, compactFloor := uint64(math.MaxUint64), uint64(math.MaxUint64)
+	for _, cv := range covers {
+		if cv.owner == o || !filtersCover(cv.subjf, subjf) {
+			continue
+		}
+		cv.owner.mu.RLock()
+		stillValid := !cv.owner.closed && cv.owner.chkGen == cv.gen
+		cv.owner.mu.RUnlock()
+		if !stillValid {
+			continue
+		}
+		if cv.holdFloor < holdLimit || (cv.holdFloor == holdLimit && cv.compactFloor > compactFloor) {
+			holdLimit = cv.holdFloor
+			compactFloor = cv.compactFloor
+		}
 	}
 
 	var smv StoreMsg
@@ -7486,8 +7763,17 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 		fseq = chkfloor
 	}
 
+	scanDflr := dflr
+	if holdLimit < math.MaxUint64 {
+		if holdLimit == 0 {
+			scanDflr = 0
+		} else if holdLimit-1 < scanDflr {
+			scanDflr = holdLimit - 1
+		}
+	}
+
 	var retryAsflr uint64
-	for seq = fseq; dflr > 0 && seq <= dflr; seq++ {
+	for seq = fseq; scanDflr > 0 && seq <= scanDflr; seq++ {
 		if filters != nil {
 			_, nseq, err = store.LoadNextMsgMulti(filters, seq, &smv)
 		} else {
@@ -7498,15 +7784,24 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 			seq = nseq
 		}
 		if err == nil {
-			// Only ack though if no error and seq <= ack floor.
-			if seq <= asflr {
+			if seq > scanDflr {
+				// We already found the first matching message past scanDflr; avoid re-scanning below.
+				if retryAsflr == 0 {
+					if seq > dflr {
+						retryAsflr = seq
+					} else {
+						retryAsflr = min(seq, compactFloor)
+					}
+				}
+				break
+			} else if seq <= asflr {
 				didRemove := mset.ackMsg(o, seq)
 				// Removing the message could fail. For example if clustered since we need to propose it.
 				// Overwrite retry floor (only the first time) to allow us to check next time if the removal was successful.
 				if didRemove && retryAsflr == 0 {
 					retryAsflr = seq
 				}
-			} else if seq <= dflr {
+			} else {
 				// Store the first entry above our ack floor, so we don't need to look it up again on retryAsflr=0.
 				if retryAsflr == 0 {
 					retryAsflr = seq
@@ -7518,32 +7813,59 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 				}
 			}
 		} else if err == ErrStoreEOF {
+			if retryAsflr == 0 {
+				retryAsflr = ss.LastSeq + 1
+			}
 			break
+		} else {
+			return interestCheckResult{}, err
 		}
 	}
 	// If retry floor was not overwritten, set to ack floor+1, we don't need to account for any retries below it.
 	// However, our ack floor may be lower than the next message we can receive, so we correct it upward if needed.
 	if retryAsflr == 0 {
-		if filters != nil {
-			_, nseq, err = store.LoadNextMsgMulti(filters, asflr+1, &smv)
-		} else {
-			_, nseq, err = store.LoadNextMsg(filter, wc, asflr+1, &smv)
+		asflrNext := asflr + 1
+		if asflr == math.MaxUint64 {
+			asflrNext = math.MaxUint64
 		}
-		if err == nil {
-			retryAsflr = max(asflr+1, nseq)
-		} else if err == ErrStoreEOF {
+		nextSeq := max(fseq, asflrNext)
+		if nextSeq >= holdLimit {
+			retryAsflr = min(ss.LastSeq+1, compactFloor)
+		} else if nextSeq > ss.LastSeq {
 			retryAsflr = ss.LastSeq + 1
+		} else {
+			if filters != nil {
+				_, nseq, err = store.LoadNextMsgMulti(filters, nextSeq, &smv)
+			} else {
+				_, nseq, err = store.LoadNextMsg(filter, wc, nextSeq, &smv)
+			}
+			if err == nil {
+				retryAsflr = max(nextSeq, nseq)
+			} else if err == ErrStoreEOF {
+				retryAsflr = ss.LastSeq + 1
+			}
 		}
 	}
 
 	o.mu.Lock()
-	// Update our check floor.
-	// Check floor must never be greater than ack floor+1, otherwise subsequent calls to this function would skip work.
-	if retryAsflr > o.chkflr {
+	valid := !o.closed && o.chkGen == gen
+	if valid && retryAsflr > o.chkflr {
 		o.chkflr = retryAsflr
 	}
+	chkflr := o.chkflr
+	curHoldFloor := uint64(math.MaxUint64)
+	if valid {
+		curHoldFloor = o.holdFloorLocked()
+	}
 	o.mu.Unlock()
-	return nil
+
+	return interestCheckResult{
+		gen:       gen,
+		subjf:     subjf,
+		holdFloor: curHoldFloor,
+		chkflr:    chkflr,
+		coverOk:   valid && chkflr > 0 && curHoldFloor < math.MaxUint64,
+	}, nil
 }
 
 func (o *consumer) resetPtmr(delay time.Duration) {

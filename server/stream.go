@@ -16,6 +16,7 @@ package server
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9111,6 +9112,136 @@ var (
 	checkInterestStateJ = defaultCheckInterestStateJ // Jitter (secs)
 )
 
+// coveringHoldFloor returns the lowest stream sequence from which another consumer
+// covering all of subjf is guaranteed to require an ack (ignoring preAcks),
+// or math.MaxUint64 if no such consumer exists or preAcks are present.
+func (mset *stream) coveringHoldFloor(ignore *consumer, subjf subjectFilters) uint64 {
+	mset.mu.RLock()
+	if len(mset.preAcks) > 0 || len(mset.consumers) == 0 {
+		mset.mu.RUnlock()
+		return math.MaxUint64
+	}
+	consumers := append([]*consumer(nil), mset.cList...)
+	mset.mu.RUnlock()
+
+	minFloor := uint64(math.MaxUint64)
+	for _, o := range consumers {
+		if o == ignore {
+			continue
+		}
+		o.mu.RLock()
+		if filtersCover(o.subjf, subjf) {
+			if f := o.holdFloorLocked(); f < minFloor {
+				minFloor = f
+			}
+		}
+		o.mu.RUnlock()
+		if minFloor <= 1 {
+			break
+		}
+	}
+	return minFloor
+}
+
+// checkConsumersInterestState checks interest state across consumers and returns the minimum check floor.
+// Caller must hold cisrun.
+func (mset *stream) checkConsumersInterestState(ss *StreamState, rp RetentionPolicy, warnAhead bool) uint64 {
+	mset.mu.RLock()
+	hasPreAcks := len(mset.preAcks) > 0
+	consumers := append([]*consumer(nil), mset.cList...)
+	accName, streamName := mset.acc.Name, mset.cfg.Name
+	mset.mu.RUnlock()
+
+	useCover := rp == InterestPolicy && !hasPreAcks && len(consumers) > 1
+	if useCover {
+		type sortEntry struct {
+			o         *consumer
+			numSubjf  int
+			holdFloor uint64
+		}
+		entries := make([]sortEntry, len(consumers))
+		for i, o := range consumers {
+			o.mu.RLock()
+			entries[i] = sortEntry{
+				o:         o,
+				numSubjf:  len(o.subjf),
+				holdFloor: o.holdFloorLocked(),
+			}
+			o.mu.RUnlock()
+		}
+		// Ordering hint only: check lower hold floors and broader filters first so they
+		// can short-circuit covered consumers. Authoritative subjf/holdFloor/gen are
+		// captured atomically inside each consumer's check.
+		slices.SortFunc(entries, func(a, b sortEntry) int {
+			if c := cmp.Compare(a.holdFloor, b.holdFloor); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.numSubjf, b.numSubjf)
+		})
+		for i, e := range entries {
+			consumers[i] = e.o
+		}
+	}
+
+	var covers []interestCover
+	asflr := uint64(math.MaxUint64)
+
+	for _, o := range consumers {
+		if mset.closed.Load() {
+			return math.MaxUint64
+		}
+
+		var activeCovers []interestCover
+		if useCover {
+			activeCovers = covers
+		}
+		res, err := o.checkStateForInterestStreamWithCovers(ss, activeCovers)
+		if warnAhead && err == errAckFloorHigherThanLastSeq {
+			o.mu.RLock()
+			s, cname, ostore := o.srv, o.name, o.store
+			var state *ConsumerState
+			var serr error
+			if ostore != nil {
+				state, serr = ostore.State()
+			}
+			o.mu.RUnlock()
+			if s != nil && serr == nil && state != nil {
+				s.RateLimitWarnf("Detected consumer '%s > %s > %s' ack floor %d is ahead of stream's last sequence %d",
+					accName, streamName, cname, state.AckFloor.Stream, ss.LastSeq)
+			}
+		}
+
+		asflr = min(asflr, res.chkflr)
+
+		if useCover && err == nil && res.coverOk {
+			cf := min(ss.LastSeq+1, max(res.holdFloor, res.chkflr))
+			redundant := false
+			for _, cv := range covers {
+				if filtersCover(cv.subjf, res.subjf) && cv.holdFloor <= res.holdFloor && cv.compactFloor >= cf {
+					cv.owner.mu.RLock()
+					stillValid := !cv.owner.closed && cv.owner.chkGen == cv.gen
+					cv.owner.mu.RUnlock()
+					if stillValid {
+						redundant = true
+						break
+					}
+				}
+			}
+			if !redundant {
+				covers = append(covers, interestCover{
+					owner:        o,
+					gen:          res.gen,
+					subjf:        res.subjf,
+					holdFloor:    res.holdFloor,
+					compactFloor: cf,
+				})
+			}
+		}
+	}
+
+	return asflr
+}
+
 // Will check for interest retention and make sure messages
 // that have been acked are processed and removed.
 // This will check the ack floors of all consumers, and adjust our first sequence accordingly.
@@ -9129,22 +9260,16 @@ func (mset *stream) checkInterestState() {
 	var ss StreamState
 	mset.store.FastState(&ss)
 
-	asflr := uint64(math.MaxUint64)
-	for _, o := range mset.getConsumers() {
-		o.checkStateForInterestStream(&ss)
-		o.mu.RLock()
-		chkflr := o.chkflr
-		o.mu.RUnlock()
-		asflr = min(asflr, chkflr)
-	}
-
 	mset.cfgMu.RLock()
 	rp := mset.cfg.Retention
 	mset.cfgMu.RUnlock()
+
+	asflr := mset.checkConsumersInterestState(&ss, rp, false)
+
 	// Remove as many messages from the "head" of the stream if there's no interest anymore.
 	// Only compact up to the current stream state, consumers may be ahead while replaying.
 	// A check floor of 0 means a consumer has not completed a check yet, and Compact(0) purges.
-	if rp == InterestPolicy && asflr != math.MaxUint64 && asflr > 0 {
+	if rp == InterestPolicy && asflr != math.MaxUint64 && asflr > 0 && !mset.closed.Load() {
 		mset.store.Compact(min(asflr, ss.LastSeq+1))
 	}
 }
@@ -9776,29 +9901,22 @@ func (a *Account) RestoreStream(ncfg *StreamConfig, r io.Reader) (*stream, error
 // This is to check for dangling messages on interest and workqueue retention streams. Only called on account enable.
 // Issue https://github.com/nats-io/nats-server/issues/3612
 func (mset *stream) checkForOrphanMsgs() {
-	mset.mu.RLock()
-	consumers := make([]*consumer, 0, len(mset.consumers))
-	for _, o := range mset.consumers {
-		consumers = append(consumers, o)
+	if mset == nil || mset.closed.Load() {
+		return
 	}
-	accName, stream := mset.acc.Name, mset.cfg.Name
+	if !mset.cisrun.CompareAndSwap(false, true) {
+		return
+	}
+	defer mset.cisrun.Store(false)
 
 	var ss StreamState
 	mset.store.FastState(&ss)
-	mset.mu.RUnlock()
 
-	for _, o := range consumers {
-		if err := o.checkStateForInterestStream(&ss); err == errAckFloorHigherThanLastSeq {
-			o.mu.RLock()
-			s, consumer := o.srv, o.name
-			state, _ := o.store.State()
-			asflr := state.AckFloor.Stream
-			o.mu.RUnlock()
-			// Warn about stream state vs our ack floor.
-			s.RateLimitWarnf("Detected consumer '%s > %s > %s' ack floor %d is ahead of stream's last sequence %d",
-				accName, stream, consumer, asflr, ss.LastSeq)
-		}
-	}
+	mset.cfgMu.RLock()
+	rp := mset.cfg.Retention
+	mset.cfgMu.RUnlock()
+
+	mset.checkConsumersInterestState(&ss, rp, true)
 }
 
 // Check on startup to make sure that consumers replication matches us.

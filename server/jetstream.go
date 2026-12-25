@@ -1322,7 +1322,7 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 	encrypted := s.getOpts().JetStreamKey != _EMPTY_
 	sc := s.getOpts().JetStreamCipher
 
-	doConsumers := func(mset *stream, odir string) {
+	doConsumers := func(mset *stream, odir string) (hadErr bool) {
 		ofis, _ := os.ReadDir(odir)
 		if len(ofis) > 0 {
 			s.Noticef("  Recovering %d consumers for stream - '%s > %s'", len(ofis), mset.accName(), mset.name())
@@ -1333,26 +1333,32 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 			key := sha256.Sum256([]byte(mset.name() + "/" + ofi.Name()))
 			if err := recoverStagedMeta(s.diskIOSemaphore(), filepath.Join(odir, ofi.Name()), key[:], js.config.SyncAlways); err != nil {
 				s.Warnf("    Error recovering consumer metafile %q: %v", metafile, err)
+				hadErr = true
 				continue
 			}
 			if _, err := os.Stat(metafile); os.IsNotExist(err) {
 				s.Warnf("    Missing consumer metafile %q", metafile)
+				hadErr = true
 				continue
 			}
 			buf, err := os.ReadFile(metafile)
 			if err != nil {
 				s.Warnf("    Error reading consumer metafile %q: %v", metafile, err)
+				hadErr = true
 				continue
 			}
 			if _, err := os.Stat(metasum); os.IsNotExist(err) {
 				s.Warnf("    Missing consumer checksum for %q", metasum)
+				hadErr = true
 				continue
 			}
 			if match, err := metaFilesMatch(metafile, metasum, key[:]); err != nil {
 				s.Warnf("    Error checking consumer metafile checksum %q: %v", metasum, err)
+				hadErr = true
 				continue
 			} else if !match {
 				s.Warnf("    Consumer metafile %q: checksums do not match", metafile)
+				hadErr = true
 				continue
 			}
 
@@ -1364,6 +1370,7 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 				nbuf, _, err := s.decryptMeta(sc, keyBuf, buf, a.Name, ctxName)
 				if err != nil {
 					s.Warnf("  Error decrypting our consumer metafile: %v", err)
+					hadErr = true
 					continue
 				}
 				buf = nbuf
@@ -1372,6 +1379,7 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 			cfg, strictErr, err := decodeConfig[FileConsumerInfo](buf)
 			if err != nil {
 				s.Warnf("    Error unmarshalling consumer metafile %q: %v", metafile, err)
+				hadErr = true
 				continue
 			}
 			if supported := supportsRequiredApiLevel(cfg.Metadata); !supported || strictErr != nil {
@@ -1424,6 +1432,7 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 					mset.setConsumer(o)
 					mset.mu.Unlock()
 				}
+				hadErr = true
 				continue
 			}
 
@@ -1443,6 +1452,8 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 					if err := os.RemoveAll(filepath.Join(odir, ofi.Name())); err != nil {
 						s.Warnf("    Error removing consumer '%s > %s > %s': %v", a.Name, mset.name(), cfg.Name, err)
 					}
+				} else {
+					hadErr = true
 				}
 				continue
 			}
@@ -1453,6 +1464,7 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 				obs.setCreatedTime(cfg.Created)
 			}
 		}
+		return hadErr
 	}
 
 	// Now recover the streams.
@@ -1706,12 +1718,26 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 
 		// Now do the consumers.
 		odir := filepath.Join(sdir, fi.Name(), consumerDir)
-		doConsumers(mset, odir)
+		hadConsumerErr := doConsumers(mset, odir)
 
 		// Collect to check for dangling messages.
 		// TODO(dlc) - Can be removed eventually.
 		if cfg.StreamConfig.Retention != LimitsPolicy {
-			mset.checkForOrphanMsgs()
+			if cfg.StreamConfig.Retention == InterestPolicy && hadConsumerErr {
+				s.Warnf("  Skipping orphan message check for stream '%s > %s' due to consumer recovery error(s)",
+					mset.accName(), mset.name())
+			} else {
+				const orphanSyncLimit = 10_000
+				if !s.JetStreamIsClustered() && s.standAloneMode() && state.Msgs > orphanSyncLimit {
+					// If startGoRoutine returns false the server is shutting down; skip the scan.
+					s.startGoRoutine(func() {
+						defer s.grWG.Done()
+						mset.checkForOrphanMsgs()
+					})
+				} else {
+					mset.checkForOrphanMsgs()
+				}
+			}
 			mset.checkConsumerReplication()
 		}
 

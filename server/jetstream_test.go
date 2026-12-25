@@ -30005,3 +30005,992 @@ func TestJetStreamDirectGetGenHeader(t *testing.T) {
 		require_Equal(t, string(hdr), string(orig))
 	}
 }
+
+func TestJetStreamInterestConsumerDeleteAvoidsExcessiveReads(t *testing.T) {
+	expireAllBlocks := func(t *testing.T, fs *fileStore) {
+		t.Helper()
+		fs.mu.RLock()
+		blks := append([]*msgBlock(nil), fs.blks...)
+		fs.mu.RUnlock()
+		for _, mb := range blks {
+			mb.mu.Lock()
+			_, err := mb.flushPendingMsgsLocked()
+			mb.clearCacheAndOffset()
+			mb.fss = nil
+			mb.mu.Unlock()
+			require_NoError(t, err)
+		}
+	}
+
+	t.Run("CaughtUpAboveThresholdZeroReads", func(t *testing.T) {
+		s := RunBasicJetStreamServer(t)
+		defer s.Shutdown()
+
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{
+			Name:      "TEST",
+			Subjects:  []string{"dev.>"},
+			Storage:   nats.FileStorage,
+			Retention: nats.InterestPolicy,
+		})
+		require_NoError(t, err)
+
+		// Slow consumer never acks seq 1, keeping FirstSeq pinned at 1.
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:       "SLOW",
+			FilterSubject: "dev.slow.>",
+			AckPolicy:     nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+
+		// Consumer holding >100k filler messages across multiple blocks.
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:       "OTHER",
+			FilterSubject: "dev.other.>",
+			AckPolicy:     nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+
+		// Target consumer will receive and ack its own messages, then become caught up
+		// while the stream advances >100k sequences past its ack floor.
+		targetSub, err := js.PullSubscribe("dev.target.>", "TARGET", nats.BindStream("TEST"))
+		require_NoError(t, err)
+
+		// Several idle consumers that previously acked one early message each.
+		idleSubs := make([]*nats.Subscription, 8)
+		for i := range idleSubs {
+			idleSubs[i], err = js.PullSubscribe(
+				fmt.Sprintf("dev.idle.%d.>", i),
+				fmt.Sprintf("IDLE_%d", i),
+				nats.BindStream("TEST"),
+			)
+			require_NoError(t, err)
+		}
+
+		mset, err := s.GlobalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		fs := mset.store.(*fileStore)
+
+		// Seq 1: pinned by SLOW.
+		_, _, err = mset.store.StoreMsg("dev.slow.1", nil, []byte("pin"), 0)
+		require_NoError(t, err)
+		// Early message for TARGET and each IDLE consumer.
+		_, _, err = mset.store.StoreMsg("dev.target.1", nil, []byte("t"), 0)
+		require_NoError(t, err)
+		for i := range idleSubs {
+			_, _, err = mset.store.StoreMsg(fmt.Sprintf("dev.idle.%d.a", i), nil, []byte("i"), 0)
+			require_NoError(t, err)
+		}
+
+		// TARGET and IDLE consumers ack their messages and are completely caught up.
+		msgs := fetchMsgs(t, targetSub, 1, 2*time.Second)
+		require_NoError(t, msgs[0].AckSync())
+		for _, sub := range idleSubs {
+			im := fetchMsgs(t, sub, 1, 2*time.Second)
+			require_NoError(t, im[0].AckSync())
+		}
+
+		// Store >100k messages for OTHER across multiple blocks so stop-start > 100_000.
+		const filler = 105_000
+		for i := range filler {
+			if i > 0 && i%15_000 == 0 {
+				fs.mu.Lock()
+				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+			}
+			_, _, err = mset.store.StoreMsg("dev.other.msg", nil, []byte("x"), 0)
+			require_NoError(t, err)
+		}
+
+		fs.mu.RLock()
+		numBlks := len(fs.blks)
+		fs.mu.RUnlock()
+		require_True(t, numBlks >= 7)
+
+		expireAllBlocks(t, fs)
+		loadsBefore := fs.cacheLoads()
+
+		// Deleting caught-up TARGET must not trigger checkInterestState or read cold blocks.
+		require_NoError(t, js.DeleteConsumer("TEST", "TARGET"))
+		time.Sleep(100 * time.Millisecond)
+
+		require_Equal(t, fs.cacheLoads()-loadsBefore, uint64(0))
+		si, err := js.StreamInfo("TEST")
+		require_NoError(t, err)
+		require_Equal(t, si.State.Msgs, uint64(filler+1))
+	})
+
+	t.Run("PendingMaxDeliveredAndUndeliveredSemantics", func(t *testing.T) {
+		s := RunBasicJetStreamServer(t)
+		defer s.Shutdown()
+
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{
+			Name:      "TEST",
+			Subjects:  []string{"dev.>"},
+			Storage:   nats.FileStorage,
+			Retention: nats.InterestPolicy,
+		})
+		require_NoError(t, err)
+
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:       "SLOW",
+			FilterSubject: "dev.slow.>",
+			AckPolicy:     nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:       "OTHER",
+			FilterSubject: "dev.other.>",
+			AckPolicy:     nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+
+		// SHARED overlaps with dev.target.shared only.
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:       "SHARED",
+			FilterSubject: "dev.target.shared",
+			AckPolicy:     nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+
+		targetSub, err := js.PullSubscribe(
+			"dev.target.>",
+			"TARGET",
+			nats.BindStream("TEST"),
+			nats.MaxDeliver(1),
+			nats.AckWait(200*time.Millisecond),
+		)
+		require_NoError(t, err)
+
+		mset, err := s.GlobalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		fs := mset.store.(*fileStore)
+
+		// Seq 1: pinned by SLOW.
+		_, _, err = mset.store.StoreMsg("dev.slow.1", nil, []byte("pin"), 0)
+		require_NoError(t, err)
+
+		// Messages for TARGET in block 1:
+		// maxDelSeq: hits MaxDeliver=1 and ack floor moves past it (remains only in o.rdc).
+		// ackedSeq: acked by TARGET so asflr advances past maxDelSeq.
+		// pendingSeq: delivered to TARGET and left pending.
+		maxDelSeq, _, err := mset.store.StoreMsg("dev.target.early", nil, []byte("maxdel"), 0)
+		require_NoError(t, err)
+		_, _, err = mset.store.StoreMsg("dev.target.early", nil, []byte("acked"), 0)
+		require_NoError(t, err)
+		pendingSeq, _, err := mset.store.StoreMsg("dev.target.early", nil, []byte("pending"), 0)
+		require_NoError(t, err)
+
+		msgs := fetchMsgs(t, targetSub, 3, 2*time.Second)
+		require_Equal(t, len(msgs), 3)
+		// Expire first message via MaxDeliver=1, ack second, leave third pending.
+		require_NoError(t, msgs[0].Nak())
+		o := mset.lookupConsumer("TARGET")
+		require_NotNil(t, o)
+		o.mu.Lock()
+		// Expire only maxDelSeq by forcing delivery count exceeded via checkPending/hasMaxDeliveries.
+		require_True(t, o.hasMaxDeliveries(maxDelSeq))
+		o.mu.Unlock()
+		require_NoError(t, msgs[1].AckSync())
+
+		// Verify maxDelSeq is preserved in stream because of o.rdc while asflr moved past it.
+		o.mu.RLock()
+		asflr := o.asflr
+		_, inRdc := o.rdc[maxDelSeq]
+		_, inPending := o.pending[pendingSeq]
+		o.mu.RUnlock()
+		require_True(t, asflr > maxDelSeq)
+		require_True(t, inRdc)
+		require_True(t, inPending)
+
+		// Add 15 unrelated cold blocks for OTHER before the target undelivered block.
+		const fillerBlocks = 15
+		const tailBlocks = 10
+		const msgsPerBlock = 20
+		for range fillerBlocks {
+			fs.mu.Lock()
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+			for range msgsPerBlock {
+				_, _, err = mset.store.StoreMsg("dev.other.x", nil, []byte("filler"), 0)
+				require_NoError(t, err)
+			}
+		}
+
+		// Target undelivered block: one exclusive to TARGET, one shared with SHARED.
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+		undelOnlySeq, _, err := mset.store.StoreMsg("dev.target.late", nil, []byte("undel-only"), 0)
+		require_NoError(t, err)
+		undelSharedSeq, _, err := mset.store.StoreMsg("dev.target.shared", nil, []byte("undel-shared"), 0)
+		require_NoError(t, err)
+
+		// Add 10 trailing unrelated cold blocks after the target undelivered block.
+		for range tailBlocks {
+			fs.mu.Lock()
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+			for range msgsPerBlock {
+				_, _, err = mset.store.StoreMsg("dev.other.y", nil, []byte("tail"), 0)
+				require_NoError(t, err)
+			}
+		}
+
+		expireAllBlocks(t, fs)
+		fs.mu.RLock()
+		targetBlkIdx := uint32(1 + fillerBlocks + 1)
+		lmbIdx := fs.lmb.index
+		unrelatedLoadsBefore := make(map[uint32]uint64)
+		for _, mb := range fs.blks {
+			// Exclude block 1 (pending/maxDelivered), target block (undelivered),
+			// and fs.lmb (RemoveMsg appends tombstones to the active last block).
+			if mb.index != 1 && mb.index != targetBlkIdx && mb.index != lmbIdx {
+				mb.mu.RLock()
+				unrelatedLoadsBefore[mb.index] = mb.cloads
+				mb.mu.RUnlock()
+			}
+		}
+		fs.mu.RUnlock()
+		require_Equal(t, len(unrelatedLoadsBefore), fillerBlocks+tailBlocks-1)
+
+		require_NoError(t, js.DeleteConsumer("TEST", "TARGET"))
+
+		// All messages exclusive to TARGET (maxDelivered < asflr, pending, undelivered) must be gone.
+		for _, seq := range []uint64{maxDelSeq, pendingSeq, undelOnlySeq} {
+			exists, err := mset.store.Exists(seq)
+			require_NoError(t, err)
+			require_False(t, exists)
+		}
+		// Shared message and SLOW's pin must still exist.
+		for _, seq := range []uint64{1, undelSharedSeq} {
+			exists, err := mset.store.Exists(seq)
+			require_NoError(t, err)
+			require_True(t, exists)
+		}
+		// Total remaining = 1 (SLOW) + (15+10)*20 (OTHER) + 1 (SHARED).
+		si, err := js.StreamInfo("TEST")
+		require_NoError(t, err)
+		require_Equal(t, si.State.Msgs, uint64(1+(fillerBlocks+tailBlocks)*msgsPerBlock+1))
+
+		// None of the 24 unrelated sealed filler or tail cold blocks may be loaded from disk.
+		type blkLoad struct {
+			idx    uint32
+			before uint64
+			after  uint64
+		}
+		var loaded []blkLoad
+		fs.mu.RLock()
+		for _, mb := range fs.blks {
+			if before, ok := unrelatedLoadsBefore[mb.index]; ok {
+				mb.mu.RLock()
+				after := mb.cloads
+				mb.mu.RUnlock()
+				if after != before {
+					loaded = append(loaded, blkLoad{idx: mb.index, before: before, after: after})
+				}
+			}
+		}
+		fs.mu.RUnlock()
+		if len(loaded) > 0 {
+			t.Fatalf("expected zero loads on unrelated blocks (targetBlkIdx=%d), got: %+v", targetBlkIdx, loaded)
+		}
+	})
+
+	t.Run("CoveredConsumerDeleteShortCircuitsWithZeroReads", func(t *testing.T) {
+		s := RunBasicJetStreamServer(t)
+		defer s.Shutdown()
+
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{
+			Name:      "TEST",
+			Subjects:  []string{"dev.>"},
+			Storage:   nats.FileStorage,
+			Retention: nats.InterestPolicy,
+		})
+		require_NoError(t, err)
+
+		// Broad consumer covers dev.> and never acks.
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:       "BROAD",
+			FilterSubject: "dev.>",
+			AckPolicy:     nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+
+		// Subset consumer lags behind all messages.
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:       "SUB",
+			FilterSubject: "dev.sub.>",
+			AckPolicy:     nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+
+		mset, err := s.GlobalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		fs := mset.store.(*fileStore)
+
+		const totalMsgs = 105_000
+		for i := range totalMsgs {
+			if i > 0 && i%15_000 == 0 {
+				fs.mu.Lock()
+				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+			}
+			_, _, err = mset.store.StoreMsg("dev.sub.1", nil, []byte("x"), 0)
+			require_NoError(t, err)
+		}
+
+		expireAllBlocks(t, fs)
+		loadsBefore := fs.cacheLoads()
+
+		require_NoError(t, js.DeleteConsumer("TEST", "SUB"))
+		time.Sleep(100 * time.Millisecond)
+
+		require_Equal(t, fs.cacheLoads()-loadsBefore, uint64(0))
+		si, err := js.StreamInfo("TEST")
+		require_NoError(t, err)
+		require_Equal(t, si.State.Msgs, uint64(totalMsgs))
+	})
+}
+
+func TestJetStreamInterestCheckStateDoesNotRescanIdleOrCoveredConsumers(t *testing.T) {
+	expireAllBlocks := func(t *testing.T, fs *fileStore) {
+		t.Helper()
+		fs.mu.RLock()
+		blks := append([]*msgBlock(nil), fs.blks...)
+		fs.mu.RUnlock()
+		for _, mb := range blks {
+			mb.mu.Lock()
+			_, err := mb.flushPendingMsgsLocked()
+			mb.clearCacheAndOffset()
+			mb.fss = nil
+			mb.mu.Unlock()
+			require_NoError(t, err)
+		}
+	}
+
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:      "TEST",
+		Subjects:  []string{"dev.>"},
+		Storage:   nats.FileStorage,
+		Retention: nats.InterestPolicy,
+	})
+	require_NoError(t, err)
+
+	// BROAD covers dev.shared.> and never acks.
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable:       "BROAD",
+		FilterSubject: "dev.shared.>",
+		AckPolicy:     nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+
+	// SUB is covered by BROAD and will ack all shared messages.
+	subSub, err := js.PullSubscribe("dev.shared.a", "SUB", nats.BindStream("TEST"))
+	require_NoError(t, err)
+
+	// IDLE consumers each ack one early message and stay idle afterwards.
+	idleSubs := make([]*nats.Subscription, 6)
+	for i := range idleSubs {
+		idleSubs[i], err = js.PullSubscribe(
+			fmt.Sprintf("dev.idle.%d.>", i),
+			fmt.Sprintf("IDLE_%d", i),
+			nats.BindStream("TEST"),
+		)
+		require_NoError(t, err)
+	}
+
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+
+	// Early idle messages (will be acked and deleted).
+	for i := range idleSubs {
+		_, _, err = mset.store.StoreMsg(fmt.Sprintf("dev.idle.%d.x", i), nil, []byte("idle"), 0)
+		require_NoError(t, err)
+	}
+	for _, sub := range idleSubs {
+		im := fetchMsgs(t, sub, 1, 2*time.Second)
+		require_NoError(t, im[0].AckSync())
+	}
+
+	// Store shared messages across 12 blocks; SUB acks them all while BROAD never acks.
+	for blk := range 12 {
+		if blk > 0 {
+			fs.mu.Lock()
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+		}
+		for range 10 {
+			_, _, err = mset.store.StoreMsg("dev.shared.a", nil, []byte("shared"), 0)
+			require_NoError(t, err)
+		}
+	}
+	sharedMsgs := fetchMsgs(t, subSub, 120, 2*time.Second)
+	for _, m := range sharedMsgs {
+		require_NoError(t, m.AckSync())
+	}
+
+	// First checkInterestState establishes chkflr for all consumers.
+	mset.checkInterestState()
+
+	// Expire all blocks to cold disk state; SUB has chkflr=0 reset to simulate startup / fresh check,
+	// while IDLE consumers already have chkflr past the old blocks.
+	subC := mset.lookupConsumer("SUB")
+	require_NotNil(t, subC)
+	subC.mu.Lock()
+	subC.chkflr = 0
+	subC.mu.Unlock()
+
+	// Add a fresh block with more dev.shared.a messages.
+	fs.mu.Lock()
+	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
+	require_NoError(t, err)
+	for range 5 {
+		_, _, err = mset.store.StoreMsg("dev.shared.a", nil, []byte("new"), 0)
+		require_NoError(t, err)
+	}
+
+	expireAllBlocks(t, fs)
+	loadsBefore := fs.cacheLoads()
+
+	// Second checkInterestState must NOT rescan all 12 cold blocks for IDLE consumers
+	// (starting from chkflr instead of asflr+1) or for SUB (covered by BROAD).
+	// At most BROAD needs to check its own head block (1 load).
+	mset.checkInterestState()
+	loads := fs.cacheLoads() - loadsBefore
+	require_LessThan(t, loads, uint64(2))
+
+	si, err := js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.Msgs, uint64(125))
+}
+
+func TestJetStreamStartupCorruptConsumerDoesNotDeleteInterestMessages(t *testing.T) {
+	storeDir := t.TempDir()
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		jetstream: {store_dir: %q}
+	`, storeDir)))
+
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:      "TEST",
+		Subjects:  []string{"foo"},
+		Storage:   nats.FileStorage,
+		Retention: nats.InterestPolicy,
+	})
+	require_NoError(t, err)
+
+	sub1, err := js.PullSubscribe("foo", "C1", nats.BindStream("TEST"))
+	require_NoError(t, err)
+	sub2, err := js.PullSubscribe("foo", "C2", nats.BindStream("TEST"))
+	require_NoError(t, err)
+
+	const total = 20
+	for range total {
+		_, err = js.Publish("foo", []byte("msg"))
+		require_NoError(t, err)
+	}
+
+	// C1 acks all 20 messages; C2 only acks 3, leaving 17 needed by C2.
+	for _, m := range fetchMsgs(t, sub1, total, 2*time.Second) {
+		require_NoError(t, m.AckSync())
+	}
+	for _, m := range fetchMsgs(t, sub2, 3, 2*time.Second) {
+		require_NoError(t, m.AckSync())
+	}
+
+	si, err := js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.Msgs, uint64(17))
+
+	sd := s.JetStreamConfig().StoreDir
+	nc.Close()
+	s.Shutdown()
+
+	// Corrupt C2's meta.inf so C2 cannot be recovered on startup.
+	c2Meta := filepath.Join(sd, "$G", "streams", "TEST", "obs", "C2", JetStreamMetaFile)
+	require_NoError(t, os.WriteFile(c2Meta, []byte("corrupt-meta"), defaultFilePerms))
+
+	s, _ = RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc, js = jsClientConnect(t, s)
+	defer nc.Close()
+
+	// Because C2 failed to recover, startup must skip checkForOrphanMsgs and preserve all 17 messages.
+	si, err = js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.Msgs, uint64(17))
+}
+
+func TestJetStreamStartupLargeInterestStreamOrphanCleanup(t *testing.T) {
+	storeDir := t.TempDir()
+	conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		jetstream: {store_dir: %q}
+	`, storeDir)))
+
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:      "TEST",
+		Subjects:  []string{"foo"},
+		Storage:   nats.FileStorage,
+		Retention: nats.InterestPolicy,
+	})
+	require_NoError(t, err)
+
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable:   "C1",
+		AckPolicy: nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	const total = 12_000 // Exceeds orphanSyncLimit (10_000) so startup runs checkForOrphanMsgs asynchronously.
+	for range total {
+		_, _, err = mset.store.StoreMsg("foo", nil, []byte("m"), 0)
+		require_NoError(t, err)
+	}
+
+	sd := s.JetStreamConfig().StoreDir
+	nc.Close()
+	s.Shutdown()
+
+	// Advance consumer ack floor to simulate dangling messages above the sync limit.
+	cstore := filepath.Join(sd, "$G", "streams", "TEST", "obs", "C1", "o.dat")
+	buf, err := os.ReadFile(cstore)
+	require_NoError(t, err)
+	state, err := decodeConsumerState(buf)
+	require_NoError(t, err)
+	const acked = 11_000
+	state.Delivered.Stream, state.Delivered.Consumer = acked, acked
+	state.AckFloor.Stream, state.AckFloor.Consumer = acked, acked
+	require_NoError(t, os.WriteFile(cstore, encodeConsumerState(state), defaultFilePerms))
+
+	s, _ = RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc, js = jsClientConnect(t, s)
+	defer nc.Close()
+
+	checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+		si, err := js.StreamInfo("TEST")
+		if err != nil {
+			return err
+		}
+		if si.State.Msgs != total-acked {
+			return fmt.Errorf("expected %d msgs after async orphan cleanup, got %d", total-acked, si.State.Msgs)
+		}
+		return nil
+	})
+}
+
+func TestJetStreamInterestConsumerDeletePoliciesAndMultiFilterUpdate(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:      "TEST",
+		Subjects:  []string{"a.*", "b.*", "c.*"},
+		Storage:   nats.FileStorage,
+		Retention: nats.InterestPolicy,
+	})
+	require_NoError(t, err)
+
+	// Consumer with AckAll on a.*, consumer with AckNone on b.*, and multi-filter consumer on [a.1, b.1, c.1].
+	subA, err := js.PullSubscribe("a.*", "CA", nats.BindStream("TEST"), nats.AckAll())
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable:       "CB",
+		FilterSubject: "b.*",
+		AckPolicy:     nats.AckNonePolicy,
+	})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable:        "CM",
+		FilterSubjects: []string{"a.1", "b.1", "c.1"},
+		AckPolicy:      nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+
+	for _, subj := range []string{"a.1", "a.2", "b.1", "b.2", "c.1"} {
+		_, err = js.Publish(subj, []byte(subj))
+		require_NoError(t, err)
+	}
+
+	// Ack a.1 on CA (AckAll); a.2 remains unacked on CA.
+	ma := fetchMsgs(t, subA, 1, 2*time.Second)
+	require_NoError(t, ma[0].AckSync())
+
+	// Delete CA (AckAll): a.2 loses interest and must be removed; a.1 is still needed by CM.
+	require_NoError(t, js.DeleteConsumer("TEST", "CA"))
+	si, err := js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.Msgs, uint64(4)) // a.1, b.1, b.2, c.1
+
+	// Delete CB (AckNone): b.2 loses interest and must be removed; b.1 is still needed by CM.
+	require_NoError(t, js.DeleteConsumer("TEST", "CB"))
+	si, err = js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.Msgs, uint64(3)) // a.1, b.1, c.1
+
+	// Narrow CM's multi-filter from [a.1, b.1, c.1] to [b.1]: a.1 and c.1 must be removed.
+	_, err = js.UpdateConsumer("TEST", &nats.ConsumerConfig{
+		Durable:        "CM",
+		FilterSubjects: []string{"b.1"},
+		AckPolicy:      nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+	si, err = js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.Msgs, uint64(1)) // b.1
+
+	// Broaden CM's filter from [b.1] to [b.>]: b.1 must stay intact.
+	_, err = js.UpdateConsumer("TEST", &nats.ConsumerConfig{
+		Durable:       "CM",
+		FilterSubject: "b.>",
+		AckPolicy:     nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+	si, err = js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.Msgs, uint64(1))
+}
+
+type hookedLoadNextStreamStore struct {
+	StreamStore
+	onLoadNext func(filter string)
+}
+
+func (h *hookedLoadNextStreamStore) LoadNextMsg(filter string, wc bool, start uint64, smp *StoreMsg) (*StoreMsg, uint64, error) {
+	if h.onLoadNext != nil {
+		h.onLoadNext(filter)
+	}
+	return h.StreamStore.LoadNextMsg(filter, wc, start, smp)
+}
+
+type closingOnceConsumerStore struct {
+	ConsumerStore
+	calls atomic.Int32
+}
+
+func (c *closingOnceConsumerStore) State() (*ConsumerState, error) {
+	if c.calls.Add(1) > 1 {
+		return nil, ErrStoreClosed
+	}
+	return c.ConsumerStore.State()
+}
+
+func TestJetStreamInterestCheckConcurrentFilterUpdateAndResetSafety(t *testing.T) {
+	t.Run("NarrowingFilterDuringCheckDoesNotPoisonCoversOrCompactNeededMsgs", func(t *testing.T) {
+		s := RunBasicJetStreamServer(t)
+		defer s.Shutdown()
+
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{
+			Name:      "TEST",
+			Subjects:  []string{"dev.>"},
+			Storage:   nats.FileStorage,
+			Retention: nats.InterestPolicy,
+		})
+		require_NoError(t, err)
+
+		// PIN has no early messages (first match at seq 102) and holdFloor=1.
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:       "PIN",
+			FilterSubject: "dev.pin.>",
+			AckPolicy:     nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+		subA, err := js.PullSubscribe("dev.>", "A", nats.BindStream("TEST"))
+		require_NoError(t, err)
+		subB, err := js.PullSubscribe("dev.b.>", "B", nats.BindStream("TEST"))
+		require_NoError(t, err)
+
+		mset, err := s.GlobalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+
+		// Seq 1..100: dev.b.1. Seq 101: dev.other.1. Seq 102: dev.pin.1.
+		const bMsgs = 100
+		for range bMsgs {
+			_, _, err = mset.store.StoreMsg("dev.b.1", nil, []byte("b"), 0)
+			require_NoError(t, err)
+		}
+		_, _, err = mset.store.StoreMsg("dev.other.1", nil, []byte("other"), 0)
+		require_NoError(t, err)
+		_, _, err = mset.store.StoreMsg("dev.pin.1", nil, []byte("pin"), 0)
+		require_NoError(t, err)
+
+		// Advance A to asflr=1 (holdFloor=2) and B to asflr=5 (holdFloor=6) through real acks
+		// so B still needs seq 6..100 and sort order is deterministically PIN (1) -> A (2) -> B (6).
+		for _, m := range fetchMsgs(t, subA, 1, 2*time.Second) {
+			require_NoError(t, m.AckSync())
+		}
+		for _, m := range fetchMsgs(t, subB, 5, 2*time.Second) {
+			require_NoError(t, m.AckSync())
+		}
+
+		oB := mset.lookupConsumer("B")
+		require_NotNil(t, oB)
+
+		// Wrap mset.store so that while PIN is checked (after entries were collected with A="dev.>"),
+		// A's filter is narrowed to "dev.other.>" before A itself is checked.
+		origStore := mset.store
+		var narrowed atomic.Bool
+		var updateErr error
+		mset.store = &hookedLoadNextStreamStore{
+			StreamStore: origStore,
+			onLoadNext: func(filter string) {
+				if filter == "dev.pin.>" && narrowed.CompareAndSwap(false, true) {
+					_, updateErr = js.UpdateConsumer("TEST", &nats.ConsumerConfig{
+						Durable:       "A",
+						FilterSubject: "dev.other.>",
+						AckPolicy:     nats.AckExplicitPolicy,
+					})
+				}
+			},
+		}
+		defer func() { mset.store = origStore }()
+
+		// Run checkInterestState: A must NOT enter covers with stale "dev.>" + new chkflr=101,
+		// and B's unacked messages (seq 6..100) must NOT be compacted away.
+		mset.checkInterestState()
+		require_True(t, narrowed.Load())
+		require_NoError(t, updateErr)
+
+		for seq := uint64(6); seq <= bMsgs; seq++ {
+			exists, err := origStore.Exists(seq)
+			require_NoError(t, err)
+			require_True(t, exists)
+		}
+		oB.mu.RLock()
+		bChkflr := oB.chkflr
+		oB.mu.RUnlock()
+		require_Equal(t, bChkflr, uint64(6))
+	})
+
+	t.Run("InFlightCheckDoesNotOverwriteResetChkflr", func(t *testing.T) {
+		s := RunBasicJetStreamServer(t)
+		defer s.Shutdown()
+
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{
+			Name:      "TEST",
+			Subjects:  []string{"dev.>"},
+			Storage:   nats.FileStorage,
+			Retention: nats.InterestPolicy,
+		})
+		require_NoError(t, err)
+
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:       "A",
+			FilterSubject: "dev.a.>",
+			AckPolicy:     nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+
+		mset, err := s.GlobalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		for range 10 {
+			_, _, err = mset.store.StoreMsg("dev.other.1", nil, []byte("x"), 0)
+			require_NoError(t, err)
+		}
+
+		oA := mset.lookupConsumer("A")
+		require_NotNil(t, oA)
+
+		// While A's interest check is in-flight inside LoadNextMsg, reset A (which resets chkflr=0 and bumps chkGen).
+		origStore := mset.store
+		var didReset atomic.Bool
+		mset.store = &hookedLoadNextStreamStore{
+			StreamStore: origStore,
+			onLoadNext: func(filter string) {
+				if filter == "dev.a.>" && didReset.CompareAndSwap(false, true) {
+					oA.mu.Lock()
+					_, _ = oA.resetLocalStartingSeq(1)
+					oA.mu.Unlock()
+				}
+			},
+		}
+		defer func() { mset.store = origStore }()
+
+		var ss StreamState
+		origStore.FastState(&ss)
+		err = oA.checkStateForInterestStream(&ss)
+		require_NoError(t, err)
+		require_True(t, didReset.Load())
+
+		// In-flight check must detect chkGen mismatch and refuse to overwrite oA.chkflr=0.
+		oA.mu.RLock()
+		chkflr := oA.chkflr
+		oA.mu.RUnlock()
+		require_Equal(t, chkflr, uint64(0))
+	})
+
+	t.Run("ReadStoredStateAndApplyStateResetChkflrAndBumpGen", func(t *testing.T) {
+		s := RunBasicJetStreamServer(t)
+		defer s.Shutdown()
+
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{
+			Name:      "TEST",
+			Subjects:  []string{"dev.>"},
+			Storage:   nats.FileStorage,
+			Retention: nats.InterestPolicy,
+		})
+		require_NoError(t, err)
+
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:       "A",
+			FilterSubject: "dev.a.>",
+			AckPolicy:     nats.AckExplicitPolicy,
+		})
+		require_NoError(t, err)
+
+		mset, err := s.GlobalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		for range 10 {
+			_, _, err = mset.store.StoreMsg("dev.other.1", nil, []byte("x"), 0)
+			require_NoError(t, err)
+		}
+
+		oA := mset.lookupConsumer("A")
+		require_NotNil(t, oA)
+
+		// Advance chkflr to a non-zero value via interest check.
+		var ss StreamState
+		mset.store.FastState(&ss)
+		require_NoError(t, oA.checkStateForInterestStream(&ss))
+
+		oA.mu.Lock()
+		require_True(t, oA.chkflr > 0)
+		genBefore := oA.chkGen
+		require_NoError(t, oA.readStoredState())
+		chkflrAfterRead := oA.chkflr
+		genAfterRead := oA.chkGen
+		oA.mu.Unlock()
+
+		require_Equal(t, chkflrAfterRead, uint64(0))
+		require_Equal(t, genAfterRead, genBefore+1)
+
+		// Advance chkflr again and verify direct applyState also resets chkflr and bumps chkGen.
+		require_NoError(t, oA.checkStateForInterestStream(&ss))
+
+		oA.mu.Lock()
+		require_True(t, oA.chkflr > 0)
+		genBeforeApply := oA.chkGen
+		state, err := oA.store.State()
+		require_NoError(t, err)
+		require_NotNil(t, state)
+		oA.applyState(state)
+		chkflrAfterApply := oA.chkflr
+		genAfterApply := oA.chkGen
+		oA.mu.Unlock()
+
+		require_Equal(t, chkflrAfterApply, uint64(0))
+		require_Equal(t, genAfterApply, genBeforeApply+1)
+	})
+}
+
+func TestJetStreamCheckForOrphanMsgsWarnAheadClosedStoreNoPanic(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:      "TEST",
+		Subjects:  []string{"foo"},
+		Storage:   nats.FileStorage,
+		Retention: nats.InterestPolicy,
+	})
+	require_NoError(t, err)
+
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable:   "C1",
+		AckPolicy: nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	for range 5 {
+		_, _, err = mset.store.StoreMsg("foo", nil, []byte("m"), 0)
+		require_NoError(t, err)
+	}
+
+	o := mset.lookupConsumer("C1")
+	require_NotNil(t, o)
+
+	// Force stored consumer ack floor ahead of stream LastSeq (5) to trigger errAckFloorHigherThanLastSeq.
+	o.mu.Lock()
+	origStore := o.store
+	require_NoError(t, origStore.ForceUpdate(&ConsumerState{
+		Delivered: SequencePair{Stream: 50, Consumer: 50},
+		AckFloor:  SequencePair{Stream: 50, Consumer: 50},
+	}))
+	// First State() call inside checkStateForInterestStreamWithCovers succeeds and returns errAckFloorHigherThanLastSeq;
+	// second State() call inside warnAhead returns (nil, ErrStoreClosed) simulating concurrent consumer deletion/close.
+	o.store = &closingOnceConsumerStore{ConsumerStore: origStore}
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		o.store = origStore
+		o.mu.Unlock()
+	}()
+
+	// Must not panic when o.store.State() returns (nil, ErrStoreClosed) on the warnAhead path.
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("unexpected panic in checkForOrphanMsgs: %v", r)
+			}
+		}()
+		mset.checkForOrphanMsgs()
+	}()
+}

@@ -9729,8 +9729,8 @@ func TestFileStoreCheckSkipFirstBlockNotLoadOldBlocks(t *testing.T) {
 		mb.mu.RUnlock()
 	}
 	fs.mu.RUnlock()
-	// We will load last block for starting seq 9, but no others should have loaded.
-	require_Equal(t, loaded, 1)
+	// With psim's lblk check, the seq-11 block is skipped too since foo.AA.bar's last block is earlier.
+	require_Equal(t, loaded, 0)
 }
 
 func TestFileStoreSyncCompressOnlyIfDirty(t *testing.T) {
@@ -20299,4 +20299,131 @@ func TestFileStoreLoadLastSeqKVCreateRejectsUnreadableBlock(t *testing.T) {
 	_, err = kv.Create("k1", []byte("v2"))
 	require_True(t, err != nil)
 	require_True(t, s.JetStreamEnabled())
+}
+
+func TestFileStoreLoadNextMsgColdBlocksPsimSkip(t *testing.T) {
+	expireAllBlocks := func(t *testing.T, fs *fileStore) {
+		t.Helper()
+		fs.mu.RLock()
+		blks := append([]*msgBlock(nil), fs.blks...)
+		fs.mu.RUnlock()
+		for _, mb := range blks {
+			mb.mu.Lock()
+			_, err := mb.flushPendingMsgsLocked()
+			mb.clearCacheAndOffset()
+			mb.fss = nil
+			mb.mu.Unlock()
+			require_NoError(t, err)
+		}
+	}
+
+	t.Run("ColdNoMatchAndLblkCutoff", func(t *testing.T) {
+		fs, err := newFileStore(
+			FileStoreConfig{StoreDir: t.TempDir()},
+			StreamConfig{Name: "TEST", Subjects: []string{"foo.>"}, Storage: FileStorage},
+		)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		var seqInBlk1, targetSeq, seqInBlk5 uint64
+		for blk := 1; blk <= 15; blk++ {
+			for j := range 10 {
+				subj := fmt.Sprintf("foo.other.%d", j)
+				if blk == 2 && j == 5 {
+					subj = "foo.target.1"
+				}
+				seq, _, err := fs.StoreMsg(subj, nil, []byte("payload"), 0)
+				require_NoError(t, err)
+				if blk == 1 && j == 5 {
+					seqInBlk1 = seq
+				}
+				if blk == 2 && j == 5 {
+					targetSeq = seq
+				}
+				if blk == 5 && j == 0 {
+					seqInBlk5 = seq
+				}
+			}
+			if blk < 15 {
+				fs.mu.Lock()
+				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+			}
+		}
+
+		expireAllBlocks(t, fs)
+		loadsBefore := fs.cacheLoads()
+
+		var smv StoreMsg
+		// Starting past lblk (block 2) must return EOF with zero disk loads.
+		_, _, err = fs.LoadNextMsg("foo.target.*", true, seqInBlk5, &smv)
+		require_Error(t, err, ErrStoreEOF)
+		require_Equal(t, fs.cacheLoads()-loadsBefore, uint64(0))
+
+		// Same for multi-filter sublist.
+		sl := gsl.NewSublist[struct{}]()
+		require_NoError(t, sl.Insert("foo.target.*", struct{}{}))
+		require_NoError(t, sl.Insert("foo.missing.>", struct{}{}))
+		_, _, err = fs.LoadNextMsgMulti(sl, seqInBlk5, &smv)
+		require_Error(t, err, ErrStoreEOF)
+		require_Equal(t, fs.cacheLoads()-loadsBefore, uint64(0))
+
+		// Starting in block 1 (before fblk=2) must skip block 1 and load only block 2.
+		sm, nseq, err := fs.LoadNextMsg("foo.target.*", true, seqInBlk1, &smv)
+		require_NoError(t, err)
+		require_Equal(t, sm.seq, targetSeq)
+		require_Equal(t, nseq, targetSeq)
+		require_Equal(t, fs.cacheLoads()-loadsBefore, uint64(1))
+
+		// Starting after targetSeq inside block 2 (now hot) must stop at lblk=2 and not load blocks 3..15.
+		_, _, err = fs.LoadNextMsg("foo.target.*", true, targetSeq+1, &smv)
+		require_Error(t, err, ErrStoreEOF)
+		require_Equal(t, fs.cacheLoads()-loadsBefore, uint64(1))
+	})
+
+	t.Run("HighSubjectCountWildcardAbove64K", func(t *testing.T) {
+		fs, err := newFileStore(
+			FileStoreConfig{StoreDir: t.TempDir()},
+			StreamConfig{Name: "TEST", Subjects: []string{"dev.>"}, Storage: FileStorage},
+		)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		// Store one matching message in block 1.
+		_, _, err = fs.StoreMsg("dev.target.a", nil, []byte("hit"), 0)
+		require_NoError(t, err)
+
+		// Exceed the former 64K wildcard psim cutoff across multiple blocks.
+		const numSubjs = 66_000
+		var seqInLaterBlk uint64
+		for i := range numSubjs {
+			if i > 0 && i%11_000 == 0 {
+				fs.mu.Lock()
+				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+			}
+			seq, _, err := fs.StoreMsg(fmt.Sprintf("dev.other.g%d.s%d", i%100, i), nil, []byte("x"), 0)
+			require_NoError(t, err)
+			if i == 22_000 {
+				seqInLaterBlk = seq
+			}
+		}
+
+		fs.mu.RLock()
+		psimSize := fs.psim.Size()
+		numBlks := len(fs.blks)
+		fs.mu.RUnlock()
+		require_True(t, psimSize > 64*1024)
+		require_True(t, numBlks >= 6)
+
+		expireAllBlocks(t, fs)
+		loadsBefore := fs.cacheLoads()
+
+		var smv StoreMsg
+		_, _, err = fs.LoadNextMsg("dev.target.>", true, seqInLaterBlk, &smv)
+		require_Error(t, err, ErrStoreEOF)
+		require_Equal(t, fs.cacheLoads()-loadsBefore, uint64(0))
+	})
 }
